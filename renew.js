@@ -9,7 +9,12 @@ const http = require('http');
 // 启用 stealth 插件
 chromium.use(stealth);
 
-const CHROME_PATH = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+// [MOBILE] تحديد مسار المتصفح تلقائي (ويندوز / لينكس / Termux-proot)
+const IS_WIN = process.platform === 'win32';
+const CHROME_CANDIDATES = IS_WIN
+    ? ["C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"]
+    : ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"];
+const CHROME_PATH = process.env.CHROME_PATH || CHROME_CANDIDATES.find(p => fs.existsSync(p)) || CHROME_CANDIDATES[0];
 const USER_DATA_DIR = path.join(__dirname, 'ChromeData_Katabump');
 const DEBUG_PORT = 9222;
 const HEADLESS = false;
@@ -157,6 +162,11 @@ async function launchNativeChrome() {
         '--no-first-run',
         '--no-default-browser-check',
     ];
+
+    // [MOBILE] أعلام لازمة على لينكس/proot (بيشتغل كـ root وبدون GPU)
+    if (!IS_WIN) {
+        args.push('--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage', '--window-size=1280,800');
+    }
 
     if (PROXY_CONFIG) {
         // Chrome 命令行只接受 server 地址，认证需要在 playright 层或者插件层处理
@@ -322,6 +332,9 @@ async function attemptTurnstileCdp(page) {
     await page.addInitScript(INJECTED_SCRIPT);
     console.log('Injection script added to page context.');
 
+    // [NEW] نتايج التفعيل لكل يوزر
+    const renewResults = [];
+
     for (let i = 0; i < users.length; i++) {
         const user = users[i];
         console.log(`\n=== Processing User ${i + 1}/${users.length}: ${user.username} ===`);
@@ -371,6 +384,8 @@ async function attemptTurnstileCdp(page) {
                         if (!fs.existsSync(photoDir)) fs.mkdirSync(photoDir, { recursive: true });
                         try { await page.screenshot({ path: path.join(photoDir, `${user.username}.png`), fullPage: true }); } catch (e) { }
 
+                        // [NEW]
+                        renewResults.push({ user: user.username, status: '❌ فشل (اللوجين)' });
                         // Skip to next user
                         continue;
                     }
@@ -390,17 +405,21 @@ async function attemptTurnstileCdp(page) {
                 console.log('Could not find "See" button. Checking if already on detail page or login failed.');
                 if (page.url().includes('login')) {
                     console.error('Login failed for user ' + user.username);
+                    // [NEW]
+                    renewResults.push({ user: user.username, status: '❌ فشل (اللوجين)' });
                     continue;
                 }
             }
 
             let renewSuccess = false;
+            let renewNotYetDate = null; // [NEW]
             // 2. 一个扁平化的主循环：尝试 Renew 整个流程 (最多 20 次)
             for (let attempt = 1; attempt <= 20; attempt++) {
 
                 // 1. 如果是重试 (attempt > 1)，说明之前失败了或者刚刷新完页面
                 // 我们直接开始寻找 Renew 按钮
                 console.log(`\n[Attempt ${attempt}/20] Looking for Renew button...`);
+                let hasCaptchaError = false; // [NEW] كان ناقص في الأصل
 
                 const renewBtn = page.getByRole('button', { name: 'Renew', exact: true }).first();
                 try {
@@ -497,6 +516,7 @@ async function attemptTurnstileCdp(page) {
 
                                     // Treat this as a "successful" run so we don't retry loop
                                     renewSuccess = true;
+                                    renewNotYetDate = dateStr; // [NEW]
                                     // Manually close modal
                                     try {
                                         const closeBtn = modal.getByLabel('Close');
@@ -548,8 +568,22 @@ async function attemptTurnstileCdp(page) {
                 }
             }
 
+            // [NEW] نتيجة التفعيل لليوزر ده
+            if (renewSuccess && renewNotYetDate) {
+                console.log(`⏳ [${user.username}] لسه مش وقت التفعيل - متاح من: ${renewNotYetDate}`);
+                renewResults.push({ user: user.username, status: `⏳ لسه (من ${renewNotYetDate})` });
+            } else if (renewSuccess) {
+                console.log(`✅ [${user.username}] نجح التفعيل`);
+                renewResults.push({ user: user.username, status: '✅ نجح' });
+            } else {
+                console.log(`❌ [${user.username}] فشل التفعيل`);
+                renewResults.push({ user: user.username, status: '❌ فشل' });
+            }
+
         } catch (err) {
             console.error(`Error processing user ${user.username}:`, err);
+            // [NEW]
+            renewResults.push({ user: user.username, status: '❌ فشل (خطأ)' });
         }
 
         // Snapshot before handling next user (Normal end of loop)
@@ -565,6 +599,10 @@ async function attemptTurnstileCdp(page) {
 
         console.log(`Finished User ${user.username}\n`);
     }
+
+    // [NEW] ملخص النتائج
+    console.log('\n===== ملخص النتائج =====');
+    renewResults.forEach(r => console.log(`${r.user}: ${r.status}`));
 
     console.log('All users processed.');
     console.log('Closing browser connection.');
