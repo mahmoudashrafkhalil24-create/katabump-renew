@@ -6,6 +6,27 @@ const { spawn } = require('child_process');
 const axios = require('axios');
 const http = require('http');
 
+// [TG] إشعار تليجرام (القيم محطوطة هنا، ولو في متغير بيئة بنفس الاسم بياخد الأولوية)
+const TG_BOT_TOKEN = process.env.TG_BOT_TOKEN || '9270070145:AAEeJ_AUzEF19mHKLpmebfWyFZNryMWmGFA';
+const TG_CHAT_ID = process.env.TG_CHAT_ID || '8761787676';
+
+async function sendTelegram(text) {
+    if (!TG_BOT_TOKEN || !TG_CHAT_ID) {
+        console.log('[Telegram] TG_BOT_TOKEN / TG_CHAT_ID not set, skipping notification.');
+        return;
+    }
+    try {
+        await axios.post(
+            `https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage`,
+            { chat_id: TG_CHAT_ID, text },
+            { timeout: 15000, proxy: false }
+        );
+        console.log('[Telegram] Notification sent.');
+    } catch (e) {
+        console.error('[Telegram] Failed to send notification:', e.message);
+    }
+}
+
 // 启用 stealth 插件
 chromium.use(stealth);
 
@@ -17,7 +38,8 @@ const CHROME_CANDIDATES = IS_WIN
 const CHROME_PATH = process.env.CHROME_PATH || CHROME_CANDIDATES.find(p => fs.existsSync(p)) || CHROME_CANDIDATES[0];
 const USER_DATA_DIR = path.join(__dirname, 'ChromeData_Katabump');
 const DEBUG_PORT = 9222;
-const HEADLESS = false;
+// شغّله بـ HEADLESS=1 لو مفيش شاشة (Termux/proot). الافتراضي زي الأول: false
+const HEADLESS = process.env.HEADLESS === '1';
 // const HTTP_PROXY = ""
 // --- Proxy Configuration ---
 const HTTP_PROXY = process.env.HTTP_PROXY; // e.g., http://user:pass@1.2.3.4:8080 or http://1.2.3.4:8080
@@ -194,9 +216,7 @@ async function launchNativeChrome() {
 
     if (!await checkPort(DEBUG_PORT)) {
         console.error('Chrome failed to start on port ' + DEBUG_PORT);
-        if (!checkPort(DEBUG_PORT)) {
-            try { chrome.kill(); } catch (e) { }
-        }
+        try { chrome.kill(); } catch (e) { }
         throw new Error('Chrome launch failed');
     }
 }
@@ -204,7 +224,10 @@ async function launchNativeChrome() {
 // 从 login.json 读取用户列表
 function getUsers() {
     try {
-        const data = fs.readFileSync(path.join(__dirname, 'login.json'), 'utf8');
+        // لو متغير USERS_JSON موجود (GitHub Actions) بياخد منه، وإلا بيقرا login.json
+        const data = process.env.USERS_JSON
+            ? process.env.USERS_JSON
+            : fs.readFileSync(path.join(__dirname, 'login.json'), 'utf8');
         const json = JSON.parse(data);
         return Array.isArray(json) ? json : (json.users || []);
     } catch (e) {
@@ -604,7 +627,18 @@ async function attemptTurnstileCdp(page) {
     console.log('\n===== ملخص النتائج =====');
     renewResults.forEach(r => console.log(`${r.user}: ${r.status}`));
 
+    // [TG] ابعت الملخص على تليجرام
+    await sendTelegram('KataBump Renew\n' + renewResults.map(r => `${r.user}: ${r.status}`).join('\n'));
+
     console.log('All users processed.');
     console.log('Closing browser connection.');
-    await browser.close();
-})();
+    try { await browser.close(); } catch (e) { }
+
+    // لو في يوزر فشل، الـ workflow يبان أحمر
+    const anyFailed = renewResults.some(r => r.status.startsWith('❌'));
+    process.exit(anyFailed ? 1 : 0);
+})().catch(async (e) => {
+    console.error('Fatal error:', e);
+    await sendTelegram('KataBump Renew\n❌ السكريبت وقع: ' + e.message);
+    process.exit(1);
+});
